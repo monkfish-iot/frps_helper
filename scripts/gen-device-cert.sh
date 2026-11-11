@@ -19,7 +19,7 @@
 # 用法：
 #   ./scripts/gen-device-cert.sh                       # 仅含默认 SANs
 #   ./scripts/gen-device-cert.sh device.example.com    # 追加 DNS
-#   ./scripts/gen-device-cert.sh 117.72.8.94 device.example.com  # 追加 IP + DNS
+#   ./scripts/gen-device-cert.sh 127.0.0.1 device.example.com  # 追加 IP + DNS
 #   DAYS=730 ./scripts/gen-device-cert.sh device.example.com     # 自定义有效期 730 天
 #
 # 前置：需安装 openssl（Windows 可用 Git Bash / WSL / OpenSSL for Windows）。
@@ -31,8 +31,8 @@ CERT_DIR="certs"
 CERT_FILE="${CERT_DIR}/device-server.crt"
 KEY_FILE="${CERT_DIR}/device-server.key"
 DAYS="${DAYS:-365}"
-ORG="frps-helper"
-CN="frps-helper-device-server"
+ORG="frps_helper"
+CN="frps_helper-device-server"
 
 # ---- 校验 openssl ----
 if ! command -v openssl >/dev/null 2>&1; then

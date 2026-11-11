@@ -1,96 +1,150 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Monkfish
+#
+# frps_helper 配置示例（字段与 config/config.go 结构一一对应）
+# 复制为 config.yaml 后按需修改；未列出的字段使用代码内默认值。
 
-server:
-  host: "0.0.0.0"
-  port: 8099
-  mode: "release"
-
+# 数据库配置（默认 SQLite）
 database:
+  type: sqlite                    # sqlite | postgres
+  file: "./data/frps_helper.db"   # SQLite 文件路径
+  # PostgreSQL 专用字段（type: postgres 时使用）
   host: "localhost"
   port: 5432
   username: "postgres"
-  password: "postgres"
-  database: "uniax"
+  password: ""
+  database: "frps_helper"
   sslmode: "disable"
   max_idle_conns: 10
   max_open_conns: 100
 
-casdoor:
-  enabled: "false"
-  endpoint: "http://localhost:8000"
-  client_id: "your_client_id"
-  client_secret: "your_client_secret"
-  certificate: "path/to/certificate"
-  organization: "your_org"
-  application: "your_app"
-  redirect_uri: "http://localhost:8099/callback"
+# FRPC 服务配置
+frpc:
+  enable: true
+  auto_register: true             # 是否允许设备首次 join 时自动注册
 
-south:
-  heartbeat_interval: 30
-  device_timeout: 120
-  batch_size: 100
-  api_key_header: "API-Key"
+  # FRPS 认证 HTTP 端口（frps.toml 中 addr = "127.0.0.1:8089"）
+  port: 8089
+  auth_bind: "127.0.0.1"          # 绑定地址，默认 127.0.0.1（仅本机可访问）
+  auth_whitelist:                 # 访问白名单，支持 IP 或 CIDR，默认 127.0.0.1
+    - "127.0.0.1"
 
-tenant:
-  default_org_id: "default"
-  enable_multi_tenant: true
-  special_org_ids:
-    admin_org_id: "admin"
-    unassigned_org_id: "unassigned"
-  business_admin_users:
-    - "admin"
+  # FRPS 管理凭证（用于 /api/v1/system/status 聚合 FRPS dashboard 运行信息）
+  frps_admin: "admin"
+  frps_password: ""
+  frps_port: 7000
+  frps_admin_addr: "127.0.0.1:9800"  # FRPS dashboard 地址（默认端口 9800）
 
-cache:
-  enabled: "true"
-  type: "memory"
-  ttl: 5
-  max_size: 10000
+  # 设备管理 HTTPS 端口
+  device_port: 6999
+  device_tls: true
+  # 设备固件信任锚写死为 /etc/skey/ca.pem（Monkfish Root CA），且只验证书链
+  # 不验主机名——因此 6999 必须使用 Monkfish Root CA 签发的服务器证书，
+  # 从原可用服务器复制 ca/server.cert.pem + ca/server.key.pem 即可，不可重新自签。
+  device_cert_file: "ca/server.cert.pem"
+  device_key_file: "ca/server.key.pem"
 
-rate_limit:
-  north:
-    enabled: true
-    qps: 100
-  south:
-    enabled: true
-    qps: 1000
+  # 双向认证（方案 D 公钥钉扎）：join/status/auth 请求验签 + 响应签名。
+  # fail-closed：server_cert_file/server_key_file 缺失或非法时服务拒绝启动。
+  mutual_auth: true
+  mutual_auth_window: 300          # 时间戳容差（秒）
+  server_cert_file: "ca/server.cert.pem"  # 服务器证书链（Monkfish Root CA 签发）
+  server_key_file: "ca/server.key.pem"    # 服务器私钥（签名响应）
 
-bind:
-  enable_row_lock: false
+  # 独立管理 HTTPS 端口（设备查询/批准、配置查看/修改；与设备接口隔离）
+  manage_port: 7443
+  manage_bind: "127.0.0.1"        # 绑定地址，默认 127.0.0.1（仅本机可访问）
+  manage_whitelist:               # 访问白名单，支持 IP 或 CIDR，默认 127.0.0.1
+    - "127.0.0.1"
 
-partition:
-  enabled: "false"
-  partition_type: "daily"
+  # 北向明文凭证查询接口（默认关闭）
+  credential_query: false
+  # credential_token: ""          # 可选，设置后必须带此 Bearer 令牌
 
+  # 下发给设备的 xfrpc 服务端地址
+  xfrpc_server_addr: "127.0.0.1"
+  xfrpc_server_port: 7000
+
+  # 设备状态上报周期（秒）
+  status_interval: 60
+
+  # 会话超时（秒），不填则自动取 status_interval * 3
+  session_ttl: 180
+
+  # 随 join/status 响应下发设备的时钟与时区信息（不参与双向认证签名原文）。
+  # 设备据 server_time 校正本地时间，并把时区写入 /etc/config/system、启用 NTP。
+  tz_iana: "Asia/Shanghai"          # IANA 时区名（写入 system.zonename）
+  tz_posix: "CST-8"                 # POSIX TZ 串（写入 system.timezone）
+  ntp_servers:                      # 下发设备的 NTP 服务器列表
+    - "ntp.aliyun.com"
+    - "cn.pool.ntp.org"
+
+  # 心跳超时阈值（秒）：超过此时间未收到心跳则标记离线，不填则回退 session_ttl
+  # offline_timeout: 180
+
+# RADIUS 扩展（设备级认证 + 记账会话记录，两个独立开关）
+#
+# 配置分层：本段为「文件默认层」，首次启动时种子进数据库 radius_configs 表（单行）。
+# 此后 GET/PUT /api/v1/config/radius（含 WrtHub-UI 认证源管理页）只读写数据库，
+# 修改本文件 radius 段不再生效；如需以文件值重新种子，删除 radius_configs 表中的行并重启。
+radius:
+  auth_enable: false               # RADIUS 认证服务（UDP，NAS 设备凭证校验）
+  acct_enable: false               # RADIUS 记账服务（UDP，Start/Interim/Stop/超时归档）
+  # auth_listen_addr: "0.0.0.0"    # 认证监听地址
+  # auth_listen_port: 8812         # 认证监听端口
+  # acct_listen_addr: "0.0.0.0"    # 记账监听地址
+  # acct_listen_port: 8813         # 记账监听端口
+  # auth_secret: ""                # 全局认证共享密钥（留空则所有认证请求被拒，
+  #                                # 已 join 设备优先使用各自独立密钥）
+  # acct_secret: ""                # 全局记账共享密钥（留空回退 auth_secret）
+  # auth_timeout: 10               # 认证请求处理超时（秒）
+  # acct_timeout: 10               # 记账请求处理超时（秒）
+  # acct_session_timeout: 600      # 会话无更新视为超时（秒，建议 > acct_interim_interval）
+  # acct_cleanup_interval: 60      # 超时会话清理扫描间隔（秒）
+  # 以下为对设备宣告的接入参数（join 时写入 devices 表并随响应下发）
+  # advertised_server: ""          # 宣告服务器地址，留空回退 frpc.xfrpc_server_addr
+  # advertised_auth_port: 0        # 宣告认证端口，0 回退 auth_listen_port
+  # advertised_acct_port: 0        # 宣告记账端口，0 回退 acct_listen_port
+  # 认证源：设备送来的 RADIUS 认证如何处理
+  #   device=设备凭证（devices 表，默认）；
+  #   local=本地 RADIUS 用户（local_users 表，独立于设备凭证）；
+  #   radius/ldap/http=转发到对应外部认证源
+  # auth_source: "device"
+  #
+  # 上游 RADIUS（auth_source=radius）：认证转发上游并原样回传；记账转发同时本地落库
+  # upstream_server: ""            # 上游服务器地址（不含端口）
+  # upstream_auth_port: 1812       # 上游认证端口
+  # upstream_acct_port: 1813       # 上游记账端口
+  # upstream_secret: ""            # 上游共享密钥（必填）
+  # upstream_stop_on_timeout: true # 会话超时未更新时向上游补发 Accounting Stop（默认 true）
+  #
+  # LDAP/AD（auth_source=ldap）：search-then-bind；记账仅本地落库
+  # ldap_server: ""
+  # ldap_port: 389                 # ldap_use_tls=true 时通常 636
+  # ldap_bind_dn: ""               # 服务账号 DN，留空=匿名检索
+  # ldap_bind_password: ""
+  # ldap_base_dn: ""               # 检索根，如 ou=users,dc=example,dc=com（必填）
+  # ldap_user_filter: "(uid=%s)"   # %s 替换为转义后的用户名（AD 常用 "(sAMAccountName=%s)"）
+  # ldap_timeout: 5                # 秒
+  # ldap_use_tls: false            # true=ldaps
+  #
+  # HTTP(S)（auth_source=http）：协议见 Documents/接口规范/HTTP认证源服务器端开发手册.md
+  # http_auth_url: ""              # 认证地址（必填）
+  # http_acct_url: ""              # 记账地址，留空=不转发记账
+  # http_password_type: "plain"    # plain | md5
+  # http_shared_secret: ""         # 请求 sign 密钥；留空=不带 sign
+  # http_timeout: 5                # 秒
+  # http_tls_verify: false         # true=校验 HTTPS 服务器证书
+  #
+  # nas_ip: ""                     # 转发时强制写入的 NAS-IP-Address（属性 4）；
+                                   # 非空时，收到的认证/记账报文中已有 NAS-IP-Address 则替换，
+                                   # 没有则追加。用于 NAT/代理场景向上游宣告正确的 NAS 地址。
+
+# 日志配置
 log:
-  level: "info"
-  output: "stdout"
-  file_path: "/var/log/uniax/uniax.log"
-  max_size: 100
-  max_backups: 10
-  max_age: 30
-
-extensions:
-  frpc:
-    enable: false
-    port: 8089
-    auth_bind: "127.0.0.1"        # 认证端口绑定地址，默认 127.0.0.1（仅本机可访问）
-    auth_whitelist:               # 认证端口访问白名单（IP 或 CIDR），默认 127.0.0.1
-      - "127.0.0.1"
-    frps_admin: "admin"
-    frps_password: "your_frps_password"
-    frps_port: 8089
-    # 设备管理服务器（xfrpc_loader 服务端，与 FRPC 扩展一体，enable=false 时不启动）
-    device_port: 6999            # 监听端口，默认 6999
-    device_tls: true             # 默认 HTTPS。证书路径留空/文件缺失时，启动自动生成 ECDSA(P-256) 自签证书到 certs/device-server.{crt,key}，有效期 1 年
-    device_cert_file: "certs/device-server.crt" # 用户证书路径；留空且 device_tls=true 时回退自动生成
-    device_key_file:  "certs/device-server.key" # 用户私钥路径；留空且 device_tls=true 时回退自动生成
-    manage_port: 7443             # 独立管理 HTTPS 端口（设备查询/批准、配置查看/修改），默认 7443
-    manage_bind: "127.0.0.1"      # 管理端口绑定地址，默认 127.0.0.1（仅本机可访问）
-    manage_whitelist:             # 管理端口访问白名单（IP 或 CIDR），默认 127.0.0.1
-      - "127.0.0.1"
-    xfrpc_server_addr: "127.0.0.1" # 下发给设备的 xfrpc(frps) 服务端地址；自签证书会把它也加入 SANs
-    xfrpc_server_port: 7000       # 下发给设备的 xfrpc(frps) bind_port
-    status_interval: 60           # 设备状态上报周期（秒）
-    session_ttl: 180              # 会话超时（秒），默认 status_interval*3
-    ac_api_key: ""                # AC 系统 API Key，用于南向函数接口上报设备心跳
+  level: "info"                   # debug | info | warn | error
+  output: "stdout"                # stdout | file
+  file_path: "./logs/frps_helper.log"
+  max_size: 100                   # MB
+  max_backups: 7
+  max_age: 30                     # days

@@ -17,6 +17,7 @@ package frpc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"frps_helper/api"
 	"frps_helper/models"
 	"frps_helper/pkg/ca"
+	"frps_helper/pkg/certmgr"
 	"frps_helper/pkg/logger"
 	"frps_helper/pkg/util"
 
@@ -46,8 +48,10 @@ type Config struct {
 	FrpsAdmin       string
 	FrpsPassword    string
 	FrpsPort        int
-	DevicePort      int // 设备管理 HTTPS 端口
-	ManagePort      int // 独立管理 HTTPS 端口
+	FrpsAdminAddr   string // FRPS dashboard 地址（状态接口聚合用）
+	Version         string // 进程版本号（状态接口展示）
+	DevicePort      int    // 设备管理 HTTPS 端口
+	ManagePort      int    // 独立管理 HTTPS 端口
 	ManageBind      string
 	ManageWhitelist []string
 	AuthBind        string
@@ -57,11 +61,30 @@ type Config struct {
 	DeviceTLS       bool
 	DeviceCertFile  string
 	DeviceKeyFile   string
+
+	// 双向认证（方案 D 公钥钉扎）：join/status/auth 请求验签 + 响应签名
+	MutualAuth       bool
+	MutualAuthWindow int
+	ServerCertFile   string
+	ServerKeyFile    string
+
 	XfrpcServerAddr string
 	XfrpcServerPort int
 	StatusInterval  int
 	SessionTTL      int
 	OfflineTimeout  int // 心跳超时阈值（秒），超时标记离线
+
+	// 随 join/status 响应下发的时钟与时区信息（不参与签名原文）
+	TZIANA     string   // IANA 时区名
+	TZPosix    string   // POSIX TZ 串
+	NTPServers []string // NTP 服务器列表
+
+	// 随 join 下发的每设备 RADIUS 对接参数（已做缺省回退）
+	RadiusAuthEnabled        bool   // RADIUS 认证服务开关（auth_enable）
+	RadiusAcctEnabled        bool   // RADIUS 记账服务开关（acct_enable）
+	RadiusAdvertisedServer   string // 宣告服务器地址（已回退 xfrpc_server_addr）
+	RadiusAdvertisedAuthPort int    // 宣告认证端口（已回退监听端口）
+	RadiusAdvertisedAcctPort int    // 宣告记账端口（已回退监听端口）
 }
 
 func (c Config) SessionTTLVal() int {
@@ -83,6 +106,55 @@ func (c Config) OfflineTimeoutVal() int {
 	return c.SessionTTLVal()
 }
 
+// defaultMutualAuthWindow 双向认证时间戳容差默认值（秒）
+const defaultMutualAuthWindow = 300
+
+// MutualAuthWindowVal 返回双向认证时间戳容差秒数，未配置时回退默认 300。
+func (c Config) MutualAuthWindowVal() int {
+	if c.MutualAuthWindow > 0 {
+		return c.MutualAuthWindow
+	}
+	return defaultMutualAuthWindow
+}
+
+// 下发设备的默认时区与 NTP 列表（未配置时使用）
+const (
+	defaultTZIANA  = "Asia/Shanghai"
+	defaultTZPosix = "CST-8"
+)
+
+var defaultNTPServers = []string{"ntp.aliyun.com", "cn.pool.ntp.org"}
+
+// TZIANAVal 返回下发的 IANA 时区，未配置时回退 Asia/Shanghai。
+func (c Config) TZIANAVal() string {
+	if s := strings.TrimSpace(c.TZIANA); s != "" {
+		return s
+	}
+	return defaultTZIANA
+}
+
+// TZPosixVal 返回下发的 POSIX 时区串，未配置时回退 CST-8。
+func (c Config) TZPosixVal() string {
+	if s := strings.TrimSpace(c.TZPosix); s != "" {
+		return s
+	}
+	return defaultTZPosix
+}
+
+// NTPServersVal 返回下发的 NTP 服务器列表，未配置时回退内置默认值。
+func (c Config) NTPServersVal() []string {
+	var out []string
+	for _, s := range c.NTPServers {
+		if v := strings.TrimSpace(s); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return append([]string(nil), defaultNTPServers...)
+	}
+	return out
+}
+
 // Server FRPC 服务，包含 FRPS 认证和设备管理两个 HTTP 服务器
 type Server struct {
 	config            Config
@@ -94,8 +166,17 @@ type Server struct {
 	deviceCleanupStop chan struct{}
 	joinLimiter       *joinRateLimiter
 	mu                sync.Mutex
-	cfgMu             sync.RWMutex // 保护运行时可变配置（auto_register 等）
+	cfgMu             sync.RWMutex // 保护运行时可变配置（auto_register、radius 宣告等）
 	running           bool
+	startedAt         time.Time // 进程启动时间（状态接口展示运行时长）
+
+	// RADIUS 扩展运行时控制器（main.go 注入，可为 nil）
+	radiusCtl RadiusController
+
+	// 证书管理：6999/7443 共用 TLS 证书热替换 + 各槽位来源展示 + 落库串行化
+	httpsCert *httpsCertHolder
+	certState *certState
+	certMu    sync.Mutex
 }
 
 func New(cfg Config, db *gorm.DB) *Server {
@@ -104,6 +185,9 @@ func New(cfg Config, db *gorm.DB) *Server {
 		db:          db,
 		mgr:         newManager(),
 		joinLimiter: newJoinRateLimiter(),
+		httpsCert:   newHTTPSCertHolder(),
+		certState:   newCertState(),
+		startedAt:   time.Now(),
 	}
 }
 
@@ -121,10 +205,127 @@ func (s *Server) setAutoRegister(v bool) {
 	s.cfgMu.Unlock()
 }
 
+// mutualAuthEnabled 读取双向认证开关
+func (s *Server) mutualAuthEnabled() bool {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.config.MutualAuth
+}
+
+// ---------- 双向认证：设备公钥钉扎（方案 D） ----------
+
+// errPubkeyConflict 同一 device_id 已钉扎了不同公钥（抢注/换钥，默认拒绝）
+var errPubkeyConflict = errors.New("device_id already registered with different key")
+
+// pinDevicePubkey 公钥钉扎：
+//   - device_id 未注册 → INSERT（首次注册）
+//   - 已注册且公钥相同 → 幂等，仅更新 last_seen_at
+//   - 已注册但公钥不同 → 拒绝（errPubkeyConflict），公钥变更需运维审批
+func (s *Server) pinDevicePubkey(deviceID, pubkeyPEM string) error {
+	var rec models.DevicePubkey
+	err := s.db.Where("device_id = ?", deviceID).First(&rec).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return s.db.Create(&models.DevicePubkey{
+				DeviceID:  deviceID,
+				PubkeyPEM: pubkeyPEM,
+				Status:    1,
+			}).Error
+		}
+		return err
+	}
+	if rec.PubkeyPEM != pubkeyPEM {
+		return errPubkeyConflict
+	}
+	now := time.Now()
+	return s.db.Model(&models.DevicePubkey{}).Where("device_id = ?", deviceID).
+		Update("last_seen_at", &now).Error
+}
+
+// getPinnedPubKey 查公钥库取设备已钉扎的公钥（status=1 正常），用于 status/auth 验签。
+func (s *Server) getPinnedPubKey(deviceID string) (*rsa.PublicKey, error) {
+	var rec models.DevicePubkey
+	if err := s.db.Where("device_id = ? AND status = 1", deviceID).First(&rec).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("device pubkey not registered")
+		}
+		return nil, err
+	}
+	return ca.ParseDevicePubkey(rec.PubkeyPEM)
+}
+
+// SetRadiusController 注入 RADIUS 扩展运行时控制器（main.go 启动后调用，可为 nil）
+func (s *Server) SetRadiusController(rc RadiusController) {
+	s.cfgMu.Lock()
+	s.radiusCtl = rc
+	s.cfgMu.Unlock()
+}
+
+// radiusAdvertised join 填充每设备 RADIUS 参数所需的全局宣告配置快照
+type radiusAdvertised struct {
+	authEnabled bool
+	acctEnabled bool
+	server      string
+	authPort    int
+	acctPort    int
+}
+
+// currentRadiusAdvertised 加锁读取全局 RADIUS 宣告配置（运行时可被北向接口更新）
+func (s *Server) currentRadiusAdvertised() radiusAdvertised {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return radiusAdvertised{
+		authEnabled: s.config.RadiusAuthEnabled,
+		acctEnabled: s.config.RadiusAcctEnabled,
+		server:      s.config.RadiusAdvertisedServer,
+		authPort:    s.config.RadiusAdvertisedAuthPort,
+		acctPort:    s.config.RadiusAdvertisedAcctPort,
+	}
+}
+
 func (s *Server) Start(ctx context.Context) error {
 	s.mu.Lock()
 	s.running = true
 	s.mu.Unlock()
+
+	// 0. 证书材料：数据库证书优先，缺失时回退配置文件/运行时自签。
+	//    ca/server-auth 槽位校验失败 fail-closed；https 槽位失败回退文件/自签。
+	caSvc := ca.Bootstrap()
+	if err := s.initCertificates(); err != nil {
+		logger.Errorf("[FRPC] certificate initialization failed: %v", err)
+		return fmt.Errorf("certificate initialization: %w", err)
+	}
+
+	// 0.1 本地密码加密密钥对（ca 槽位）为必选项：
+	//    join 新设备时加密生成默认密码、auth/凭证查询时解密比对，两种认证模式都依赖。
+	//    缺失时 fail-closed，避免运行期请求路径上 ca.Get() 为 nil 触发空指针。
+	if !caSvc.HasLocalCA() {
+		logger.Errorf("[FRPC] CA service unavailable: ca/ca_key.pem and ca/ca_cert.pem not found " +
+			"(required for device credential encryption; see ca/readme.txt)")
+		return fmt.Errorf("CA service not initialized: ca/ca_key.pem and ca/ca_cert.pem are required")
+	}
+
+	// 0.5 双向认证（方案 D 公钥钉扎）：服务器证书链优先取数据库 server-auth 槽位，
+	//     未配置时回退 server_cert_file/server_key_file（fail-closed）。
+	if s.mutualAuthEnabled() {
+		if !caSvc.HasServerAuth() {
+			serverCert := strings.TrimSpace(s.config.ServerCertFile)
+			serverKey := strings.TrimSpace(s.config.ServerKeyFile)
+			if serverCert == "" || serverKey == "" {
+				logger.Errorf("[FRPC] mutual_auth=true but server_cert_file/server_key_file not configured")
+				return fmt.Errorf("mutual_auth: certificate paths not configured")
+			}
+			if err := ca.InitMutualAuth(serverCert, serverKey); err != nil {
+				logger.Errorf("[FRPC] mutual auth CA init failed: %v", err)
+				return fmt.Errorf("mutual auth init: %w", err)
+			}
+			// server-auth 由配置文件加载：补记来源（DB 无记录时）。
+			if s.certState.source(certmgr.PurposeServerAuth) != "db" {
+				s.certState.setSource(certmgr.PurposeServerAuth, "file")
+			}
+		}
+		logger.Info("[FRPC] mutual auth enabled (pubkey pinning + server cert chain)")
+	}
 
 	// 1. FRPS 认证服务器 (HTTP)
 	authMux := http.NewServeMux()
@@ -320,8 +521,114 @@ func genDeviceJoinPassword() (userName, encPassword string, err error) {
 	return "root", enc, nil
 }
 
+// radSecretLen 每设备 RADIUS 共享密钥长度。
+// 设备端 webauthd secret 接收缓冲 32 字节（含结尾 \0），安全上限 27 字符，取 24。
+const radSecretLen = 24
+
+// genRadiusSecret 生成每设备独立 RADIUS 共享密钥（仅大小写字母+数字，
+// 避免符号在设备侧 shell/配置文件中引发转义问题）。
+func genRadiusSecret() (string, error) {
+	const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	buf := make([]byte, radSecretLen)
+	for i := range buf {
+		b, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", err
+		}
+		buf[i] = charset[b.Int64()]
+	}
+	return string(buf), nil
+}
+
+func (s *Server) radiusEnabled() bool {
+	ra := s.currentRadiusAdvertised()
+	return ra.authEnabled || ra.acctEnabled
+}
+
+// buildRadiusJoinUpdates 按 join 时策略计算待写入的 RADIUS 列（仅含需更新项）。
+//   - 地址/端口取全局宣告配置；nas_ip 同宣告服务器地址（ra.server，与下发给设备的
+//     primary_auth_server 一致，代替 join HTTP 源 IP）；
+//   - auth/acct secret 每设备各自独立随机生成，为空才生成（不覆盖已有值）；
+//   - 地址/端口/nas_ip：全局宣告配置与库中当前值不一致时同步更新，
+//     解决"配置变更后旧值滞留导致设备一直拿到过期地址"的问题；
+//   - 半开时只处理已启用侧字段，另一侧留空，后续启用时下次 join 补齐。
+//
+// cur 为库中当前记录（新建设备传零值）；返回 map 同时适用于 struct 赋值与 Updates。
+func (s *Server) buildRadiusJoinUpdates(cur *models.Device) (map[string]interface{}, error) {
+	updates := map[string]interface{}{}
+	ra := s.currentRadiusAdvertised()
+	if !ra.authEnabled && !ra.acctEnabled {
+		return updates, nil
+	}
+
+	// 宣告地址有效时才同步地址类字段，避免把空配置刷进库
+	syncServer := ra.server != ""
+
+	if ra.authEnabled {
+		if syncServer && cur.RadAuthServer != ra.server {
+			updates["rad_auth_server"] = ra.server
+		}
+		if ra.authPort > 0 && cur.RadAuthPort != ra.authPort {
+			updates["rad_auth_port"] = ra.authPort
+		}
+		if cur.RadAuthSecret == "" {
+			sec, err := genRadiusSecret()
+			if err != nil {
+				return nil, fmt.Errorf("gen rad auth secret: %w", err)
+			}
+			updates["rad_auth_secret"] = sec
+		}
+	}
+	if ra.acctEnabled {
+		if syncServer && cur.RadAcctServer != ra.server {
+			updates["rad_acct_server"] = ra.server
+		}
+		if ra.acctPort > 0 && cur.RadAcctPort != ra.acctPort {
+			updates["rad_acct_port"] = ra.acctPort
+		}
+		if cur.RadAcctSecret == "" {
+			sec, err := genRadiusSecret()
+			if err != nil {
+				return nil, fmt.Errorf("gen rad acct secret: %w", err)
+			}
+			updates["rad_acct_secret"] = sec
+		}
+	}
+	if syncServer && cur.RadNasIP != ra.server {
+		updates["rad_nas_ip"] = ra.server
+	}
+	return updates, nil
+}
+
+// applyRadiusUpdatesToStruct 将 buildRadiusJoinUpdates 的结果写入设备 struct
+// （用于新建设备 Create 前组装）。
+func applyRadiusUpdatesToStruct(d *models.Device, u map[string]interface{}) {
+	if v, ok := u["rad_auth_server"].(string); ok {
+		d.RadAuthServer = v
+	}
+	if v, ok := u["rad_acct_server"].(string); ok {
+		d.RadAcctServer = v
+	}
+	if v, ok := u["rad_nas_ip"].(string); ok {
+		d.RadNasIP = v
+	}
+	if v, ok := u["rad_auth_secret"].(string); ok {
+		d.RadAuthSecret = v
+	}
+	if v, ok := u["rad_acct_secret"].(string); ok {
+		d.RadAcctSecret = v
+	}
+	if v, ok := u["rad_auth_port"].(int); ok {
+		d.RadAuthPort = v
+	}
+	if v, ok := u["rad_acct_port"].(int); ok {
+		d.RadAcctPort = v
+	}
+}
+
 // upsertDeviceOnJoin 设备 join 时创建或更新设备记录
-func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
+// （含每设备 RADIUS 对接参数的空值填充）。
+func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID, clientIP string) error {
 	deviceID := req.DeviceID
 	if deviceID == "" {
 		deviceID = req.MAC
@@ -329,6 +636,16 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 	umac := util.StrMac2Uint64(req.MAC)
 
 	device, err := s.getDeviceByDeviceID(deviceID)
+	if err != nil {
+		return err
+	}
+
+	// 每设备 RADIUS 参数空值填充（新建设备 cur 为零值）
+	radCur := device
+	if radCur == nil {
+		radCur = &models.Device{}
+	}
+	radUpdates, err := s.buildRadiusJoinUpdates(radCur)
 	if err != nil {
 		return err
 	}
@@ -345,6 +662,7 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 			TenantOrgID:      "default",
 			DeviceID:         deviceID,
 			SessionID:        sessionID,
+			LanIP:            req.IP,
 			DeviceName:       req.Hostname,
 			Model:            req.Model,
 			Vendor:           "frpc",
@@ -359,6 +677,7 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 			LastHeartbeat:    &now,
 			OnlineSince:      &now,
 		}
+		applyRadiusUpdatesToStruct(device, radUpdates)
 		if err := s.db.Create(device).Error; err != nil {
 			// 唯一冲突 → fallback 更新。
 			// 注意：冲突可能来自 device_id 或 umac。典型场景是设备 device_id
@@ -384,6 +703,9 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 					"online_since": gorm.Expr(
 						"CASE WHEN online_since IS NULL OR status = 'offline' THEN ? ELSE online_since END", now),
 				}
+				if req.IP != "" {
+					updates["lan_ip"] = req.IP
+				}
 				if req.Hostname != "" {
 					updates["device_name"] = req.Hostname
 				}
@@ -392,6 +714,10 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 				}
 				if req.PubKey != "" {
 					updates["pub_key"] = req.PubKey
+				}
+				// RADIUS 参数空值填充（含首次生成每设备密钥）
+				for k, v := range radUpdates {
+					updates[k] = v
 				}
 				// 若现有记录无凭证，补齐（预注册场景）
 				if existing == nil || existing.UserName == "" || existing.Password == "" {
@@ -451,8 +777,16 @@ func (s *Server) upsertDeviceOnJoin(req joinRequest, sessionID string) error {
 	if req.MAC != "" {
 		updates["mac_address"] = req.MAC
 	}
+	if req.IP != "" {
+		updates["lan_ip"] = req.IP
+	}
 	if umac != 0 {
 		updates["umac"] = umac
+	}
+
+	// RADIUS 参数空值填充（已有值含北向接口编辑值不被覆盖）
+	for k, v := range radUpdates {
+		updates[k] = v
 	}
 
 	// 预注册的设备可能没有凭证（username/password 为空），
@@ -565,15 +899,20 @@ func (s *Server) updateDeviceStatus(deviceID string, st statusRequest) error {
 	}
 	additionalJSON, _ := json.Marshal(additional)
 
+	updates := map[string]interface{}{
+		"status":         "online",
+		"last_heartbeat": now,
+		"online_since": gorm.Expr(
+			"CASE WHEN online_since IS NULL OR status = 'offline' THEN ? ELSE online_since END", now),
+		"additional_data": additionalJSON,
+	}
+	if st.IP != "" {
+		updates["lan_ip"] = st.IP
+	}
+
 	return s.db.Model(&models.Device{}).
 		Where("device_id = ? AND deleted_at IS NULL", deviceID).
-		Updates(map[string]interface{}{
-			"status":         "online",
-			"last_heartbeat": now,
-			"online_since": gorm.Expr(
-				"CASE WHEN online_since IS NULL OR status = 'offline' THEN ? ELSE online_since END", now),
-			"additional_data": additionalJSON,
-		}).Error
+		Updates(updates).Error
 }
 
 func isDuplicateKeyError(err error) bool {

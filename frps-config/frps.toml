@@ -5,10 +5,12 @@ vhostHTTPSPort = 20000
 subdomainHost = "frpclient.local"
 
 [webServer]
-addr = "0.0.0.0"
+# dashboard 默认只绑本机（管理面不应直接暴露公网，云安全组也不要放行 9800）。
+# 需要远程查看时改为 0.0.0.0 并务必先改掉下面的默认口令，或经 SSH 隧道访问。
+addr = "127.0.0.1"
 port = 9800
 user = "admin"
-password = "PassWord"
+password = "your_password"   # 生产必改
 
 [[httpPlugins]]
 name = "my-auth"

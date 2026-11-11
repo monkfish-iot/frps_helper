@@ -94,7 +94,21 @@ func InitDB(config *DatabaseConfig) (*gorm.DB, error) {
 	}
 
 	// 自动迁移表结构（幂等，只增不减）
-	if err := db.AutoMigrate(&models.Device{}); err != nil {
+	if err := db.AutoMigrate(
+		&models.Device{},
+		&models.DevicePubkey{},
+		&models.DeviceConfigSnapshot{},
+		&models.DeviceConfigItem{},
+		&models.DeviceConfigPolicy{},
+		&models.RadiusAcctSession{},
+		&models.RadiusAcctSessionHistory{},
+		&models.RadiusConfig{},
+		&models.LocalUser{},
+		&models.LocalUserLoginLog{},
+		&models.Certificate{},
+		&models.CertificateVersion{},
+		&models.CertificateBackup{},
+	); err != nil {
 		logger.Errorf("Failed to auto-migrate database schema: %v", err)
 	} else {
 		logger.Info("Database schema migrated successfully")

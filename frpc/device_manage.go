@@ -42,9 +42,24 @@ func (s *Server) startManageServer(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/devices", s.handleDevices)
 	mux.HandleFunc("/api/v1/devices/pre-register", s.handlePreRegisterDevice)
+	mux.HandleFunc("/api/v1/devices/delete", s.handleDeleteDevice)
 	mux.HandleFunc("/api/v1/devices/session/", s.handleDeviceBySession)
 	mux.HandleFunc("/api/v1/credentials/", s.handleQueryCredential)
 	mux.HandleFunc("/api/v1/config/auto_register", s.handleAutoRegisterConfig)
+	mux.HandleFunc("/api/v1/config/radius", s.handleRadiusConfig)
+	mux.HandleFunc("/api/v1/config/snapshots", s.handleConfigSnapshots)
+	mux.HandleFunc("/api/v1/config/snapshots/", s.handleConfigSnapshotByID)
+	mux.HandleFunc("/api/v1/config/items", s.handleConfigItems)
+	mux.HandleFunc("/api/v1/config/policy/", s.handleConfigPolicy)
+	mux.HandleFunc("/api/v1/devices/radius", s.handleDeviceRadiusList)
+	mux.HandleFunc("/api/v1/devices/radius/", s.handleDeviceRadius)
+	mux.HandleFunc("/api/v1/radius/sessions", s.handleRadiusSessions)
+	mux.HandleFunc("/api/v1/local-users", s.handleLocalUsers)
+	mux.HandleFunc("/api/v1/local-users/", s.handleLocalUserByID)
+	// 证书管理：/api/v1/certificates 与 /api/v1/certificates/{purpose}[/{action}]
+	mux.HandleFunc("/api/v1/certificates", s.handleCertificates)
+	mux.HandleFunc("/api/v1/certificates/", s.handleCertificates)
+	mux.HandleFunc("/api/v1/system/status", s.handleSystemStatus)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -63,12 +78,20 @@ func (s *Server) startManageServer(ctx context.Context) error {
 	acl := newIPACL(whitelist)
 	s.manageServer = &http.Server{Addr: addr, Handler: acl.middleware(mux, "manage")}
 
-	certFile, keyFile, useTLS := resolveDeviceTLS(s.config)
+	useTLS := s.config.DeviceTLS
+	if useTLS && s.httpsCert.get() == nil {
+		logger.Warnf("[FRPC] manage TLS enabled but no certificate available, fallback to HTTP")
+		useTLS = false
+	}
+	if useTLS {
+		// 证书由证书管理接口热替换（GetCertificate），不再绑定具体文件。
+		s.manageServer.TLSConfig = s.tlsConfig()
+	}
 
 	go func() {
 		if useTLS {
 			logger.Infof("[FRPC] manage server starting on %s (HTTPS, whitelist=%v)", addr, whitelist)
-			if err := s.manageServer.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+			if err := s.manageServer.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
 				logger.Errorf("[FRPC] manage server (TLS) error: %v", err)
 			}
 		} else {
@@ -355,6 +378,60 @@ func (s *Server) handlePreRegisterDevice(w http.ResponseWriter, r *http.Request)
 	s.writeDeviceResp(w, codeOK, "ok", dev)
 }
 
+// deleteDeviceRequest 删除设备请求。
+type deleteDeviceRequest struct {
+	DeviceID string `json:"device_id"`
+}
+
+// handleDeleteDevice 逻辑删除设备（软删除：写 deleted_at，不物理删库）。
+// 在线设备拒绝删除：其连接仍在，删除记录会让管理面与活跃会话不一致。
+func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		s.writeDeviceResp(w, codeBadParam, "method not allowed", nil)
+		return
+	}
+
+	var req deleteDeviceRequest
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDeviceResp(w, codeBadParam, "invalid JSON: "+err.Error(), nil)
+		return
+	}
+
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		s.writeDeviceResp(w, codeBadParam, "device_id is required", nil)
+		return
+	}
+
+	dev, err := s.getDeviceByDeviceID(deviceID)
+	if err != nil {
+		logger.Errorf("[FRPC DEVICE] delete query DB error: device_id=%s err=%v", deviceID, err)
+		s.writeDeviceResp(w, codeInternal, "internal error", nil)
+		return
+	}
+	if dev == nil {
+		s.writeDeviceResp(w, codeBadParam, "device not found", nil)
+		return
+	}
+	if dev.Status == "online" {
+		s.writeDeviceResp(w, codeBadParam, "device is online, disconnect it before delete", nil)
+		return
+	}
+
+	if err := s.db.Where("device_id = ? AND deleted_at IS NULL", deviceID).
+		Delete(&models.Device{}).Error; err != nil {
+		logger.Errorf("[FRPC DEVICE] delete failed: device_id=%s err=%v", deviceID, err)
+		s.writeDeviceResp(w, codeInternal, "internal error", nil)
+		return
+	}
+
+	logger.Infof("[FRPC DEVICE] soft deleted device: device_id=%s name=%s status=%s", deviceID, dev.DeviceName, dev.Status)
+	s.writeDeviceResp(w, codeOK, "ok", map[string]interface{}{
+		"device_id": deviceID,
+		"deleted":   true,
+	})
+}
+
 // createDeviceRequest 手动注册/批准设备请求
 type createDeviceRequest struct {
 	DeviceID   string `json:"device_id"`
@@ -364,6 +441,9 @@ type createDeviceRequest struct {
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	Status     string `json:"status"`
+	// frpc_mode 每设备 frpc 开关：on=强制开启，off=强制不执行，auto=自动(IP对比)。
+	// 指针类型区分"未传"（不动原配置）与"显式清空"（传 "auto"）。
+	FrpcMode *string `json:"frpc_mode"`
 }
 
 // handleCreateDevice 手动注册/批准设备（作为加入白名单）
@@ -397,6 +477,20 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 可选：每设备 frpc 开关校验并规范化（auto 统一存为空串）
+	if req.FrpcMode != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.FrpcMode))
+		switch v {
+		case "on", "off":
+			*req.FrpcMode = v
+		case "", "auto":
+			*req.FrpcMode = ""
+		default:
+			s.writeDeviceResp(w, codeBadParam, "invalid frpc_mode (on|off|auto)", nil)
+			return
+		}
+	}
+
 	device, err := s.getDeviceByDeviceID(deviceID)
 	if err != nil {
 		logger.Errorf("[FRPC DEVICE] create/approve DB error: device_id=%s err=%v", deviceID, err)
@@ -422,6 +516,9 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 			Status:           status,
 			AssignmentStatus: "assigned",
 			LastHeartbeat:    &now,
+		}
+		if req.FrpcMode != nil {
+			newDev.FrpcMode = *req.FrpcMode
 		}
 		if err := s.db.Create(newDev).Error; err != nil {
 			if isDuplicateKeyError(err) {
@@ -467,6 +564,9 @@ func (s *Server) updateDeviceFields(deviceID string, req createDeviceRequest, st
 	}
 	if req.Password != "" {
 		updates["password"] = req.Password
+	}
+	if req.FrpcMode != nil {
+		updates["frpc_mode"] = *req.FrpcMode
 	}
 	if err := s.db.Model(&models.Device{}).
 		Where("device_id = ? AND deleted_at IS NULL", deviceID).
@@ -553,4 +653,164 @@ func (s *Server) recordPendingJoin(req joinRequest, deviceID, ip string) {
 		}).Error; err != nil {
 		logger.Errorf("[FRPC DEVICE] recordPendingJoin update failed: device_id=%s err=%v", deviceID, err)
 	}
+}
+
+// 每设备 RADIUS 参数字段长度上限（北向接口校验用）
+const (
+	maxRadServerLen = 64
+	maxRadSecretLen = 64
+)
+
+// deviceRadiusUpdateRequest 北向更新每设备 RADIUS 参数请求。
+// 指针字段区分"未传"（nil，不动原值）与"显式赋值"（含空串清空，
+// 清空后下次 join 自动重新填充；port 传 0 清空）。
+type deviceRadiusUpdateRequest struct {
+	RadAuthServer *string `json:"rad_auth_server"`
+	RadAcctServer *string `json:"rad_acct_server"`
+	RadNasIP      *string `json:"rad_nas_ip"`
+	RadAuthSecret *string `json:"rad_auth_secret"`
+	RadAcctSecret *string `json:"rad_acct_secret"`
+	RadAuthPort   *int    `json:"rad_auth_port"`
+	RadAcctPort   *int    `json:"rad_acct_port"`
+}
+
+// handleDeviceRadius 北向每设备 RADIUS 参数接口：
+// GET  /api/v1/devices/radius/{device_id}  查看密钥与对接参数
+// PUT  /api/v1/devices/radius/{device_id}  编辑参数（可重新生成密钥）
+func (s *Server) handleDeviceRadius(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimPrefix(r.URL.Path, "/api/v1/devices/radius/")
+	deviceID = strings.Trim(strings.TrimSpace(deviceID), "/")
+	if deviceID == "" {
+		s.writeDeviceResp(w, codeBadParam, "device_id is required", nil)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		s.handleGetDeviceRadius(w, deviceID)
+	case http.MethodPut, http.MethodPost:
+		s.handleUpdateDeviceRadius(w, r, deviceID)
+	default:
+		s.writeDeviceResp(w, codeBadParam, "method not allowed", nil)
+	}
+}
+
+// radDeviceResp 组装响应体（secrets 透出，供运维与设备端排障）
+func radDeviceResp(d *models.Device) map[string]interface{} {
+	return map[string]interface{}{
+		"device_id":       d.DeviceID,
+		"rad_auth_server": d.RadAuthServer,
+		"rad_auth_port":   d.RadAuthPort,
+		"rad_auth_secret": d.RadAuthSecret,
+		"rad_acct_server": d.RadAcctServer,
+		"rad_acct_port":   d.RadAcctPort,
+		"rad_acct_secret": d.RadAcctSecret,
+		"rad_nas_ip":      d.RadNasIP,
+	}
+}
+
+func (s *Server) handleGetDeviceRadius(w http.ResponseWriter, deviceID string) {
+	dev, err := s.getDeviceByDeviceID(deviceID)
+	if err != nil {
+		logger.Errorf("[FRPC RADIUS] query DB error: device_id=%s err=%v", deviceID, err)
+		s.writeDeviceResp(w, codeInternal, "internal error", nil)
+		return
+	}
+	if dev == nil {
+		s.writeDeviceResp(w, codeBadParam, "device not found", nil)
+		return
+	}
+	logger.Infof("[FRPC RADIUS] queried device radius: device_id=%s", deviceID)
+	s.writeDeviceResp(w, codeOK, "ok", radDeviceResp(dev))
+}
+
+func (s *Server) handleUpdateDeviceRadius(w http.ResponseWriter, r *http.Request, deviceID string) {
+	var req deviceRadiusUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		s.writeDeviceResp(w, codeBadParam, "invalid JSON: "+err.Error(), nil)
+		return
+	}
+
+	dev, err := s.getDeviceByDeviceID(deviceID)
+	if err != nil {
+		logger.Errorf("[FRPC RADIUS] query DB error: device_id=%s err=%v", deviceID, err)
+		s.writeDeviceResp(w, codeInternal, "internal error", nil)
+		return
+	}
+	if dev == nil {
+		s.writeDeviceResp(w, codeBadParam, "device not found", nil)
+		return
+	}
+
+	updates := map[string]interface{}{}
+
+	checkLen := func(field string, label string) bool {
+		if len(field) > maxRadServerLen {
+			s.writeDeviceResp(w, codeBadParam, label+" too long (max 64)", nil)
+			return false
+		}
+		return true
+	}
+	if req.RadAuthServer != nil && !checkLen(*req.RadAuthServer, "rad_auth_server") {
+		return
+	}
+	if req.RadAcctServer != nil && !checkLen(*req.RadAcctServer, "rad_acct_server") {
+		return
+	}
+	if req.RadNasIP != nil && !checkLen(*req.RadNasIP, "rad_nas_ip") {
+		return
+	}
+	if req.RadAuthSecret != nil && len(*req.RadAuthSecret) > maxRadSecretLen {
+		s.writeDeviceResp(w, codeBadParam, "rad_auth_secret too long (max 64)", nil)
+		return
+	}
+	if req.RadAcctSecret != nil && len(*req.RadAcctSecret) > maxRadSecretLen {
+		s.writeDeviceResp(w, codeBadParam, "rad_acct_secret too long (max 64)", nil)
+		return
+	}
+	if req.RadAuthPort != nil && (*req.RadAuthPort < 0 || *req.RadAuthPort > 65535) {
+		s.writeDeviceResp(w, codeBadParam, "invalid rad_auth_port", nil)
+		return
+	}
+	if req.RadAcctPort != nil && (*req.RadAcctPort < 0 || *req.RadAcctPort > 65535) {
+		s.writeDeviceResp(w, codeBadParam, "invalid rad_acct_port", nil)
+		return
+	}
+
+	if req.RadAuthServer != nil {
+		updates["rad_auth_server"] = *req.RadAuthServer
+	}
+	if req.RadAcctServer != nil {
+		updates["rad_acct_server"] = *req.RadAcctServer
+	}
+	if req.RadNasIP != nil {
+		updates["rad_nas_ip"] = *req.RadNasIP
+	}
+	if req.RadAuthSecret != nil {
+		updates["rad_auth_secret"] = *req.RadAuthSecret
+	}
+	if req.RadAcctSecret != nil {
+		updates["rad_acct_secret"] = *req.RadAcctSecret
+	}
+	if req.RadAuthPort != nil {
+		updates["rad_auth_port"] = *req.RadAuthPort
+	}
+	if req.RadAcctPort != nil {
+		updates["rad_acct_port"] = *req.RadAcctPort
+	}
+
+	if len(updates) > 0 {
+		if err := s.db.Model(&models.Device{}).
+			Where("device_id = ? AND deleted_at IS NULL", deviceID).
+			Updates(updates).Error; err != nil {
+			logger.Errorf("[FRPC RADIUS] update failed: device_id=%s err=%v", deviceID, err)
+			s.writeDeviceResp(w, codeInternal, "internal error", nil)
+			return
+		}
+	}
+
+	logger.Infof("[FRPC RADIUS] updated device radius: device_id=%s fields=%v", deviceID, updates)
+
+	dev, _ = s.getDeviceByDeviceID(deviceID)
+	s.writeDeviceResp(w, codeOK, "ok", radDeviceResp(dev))
 }

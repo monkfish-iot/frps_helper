@@ -44,9 +44,11 @@ const (
 // 1. DeviceTLS=false → HTTP
 // 2. DeviceTLS=true 且配置路径非空且文件存在 → 使用用户证书
 // 3. DeviceTLS=true 且路径未配置或文件缺失 → 自动生成自签证书
-func resolveDeviceTLS(cfg Config) (certFile, keyFile string, useTLS bool) {
+//
+// generated 表示证书来源是否为运行时自签（用于来源展示与告警）。
+func resolveDeviceTLS(cfg Config) (certFile, keyFile string, useTLS bool, generated bool) {
 	if !cfg.DeviceTLS {
-		return "", "", false
+		return "", "", false, false
 	}
 
 	cert := strings.TrimSpace(cfg.DeviceCertFile)
@@ -54,24 +56,24 @@ func resolveDeviceTLS(cfg Config) (certFile, keyFile string, useTLS bool) {
 
 	if cert != "" && key != "" && fileExists(cert) && fileExists(key) {
 		dumpCertInfo(cert, cfg.XfrpcServerAddr)
-		return cert, key, true
+		return cert, key, true, false
 	}
 
 	if err := os.MkdirAll(defaultCertDir, 0o755); err != nil {
 		logger.Errorf("[FRPC] failed to create cert dir %s: %v", defaultCertDir, err)
-		return "", "", false
+		return "", "", false, false
 	}
 
 	hosts := buildDefaultCertHosts(cfg.XfrpcServerAddr)
 	if err := generateSelfSignedCert(defaultCertFile, defaultKeyFile, hosts); err != nil {
 		logger.Errorf("[FRPC] auto-generate TLS cert failed: %v", err)
-		return "", "", false
+		return "", "", false, false
 	}
 
 	logger.Infof("[FRPC] auto-generated self-signed TLS cert (valid %s → %s)",
 		time.Now().Format("2006-01-02"), time.Now().Add(defaultCertValidity).Format("2006-01-02"))
 	dumpCertInfo(defaultCertFile, cfg.XfrpcServerAddr)
-	return defaultCertFile, defaultKeyFile, true
+	return defaultCertFile, defaultKeyFile, true, true
 }
 
 func buildDefaultCertHosts(xfrpcServerAddr string) []string {
@@ -109,8 +111,8 @@ func generateSelfSignedCert(certPath, keyPath string, hosts []string) error {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			Organization: []string{"frps-helper"},
-			CommonName:   "frps-helper-device-server",
+			Organization: []string{"frps_helper"},
+			CommonName:   "frps_helper-device-server",
 		},
 		NotBefore: notBefore,
 		NotAfter:  notBefore.Add(defaultCertValidity),

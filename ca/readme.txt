@@ -6,7 +6,7 @@
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out ca/ca_key.pem
 
 # 2. 提取公钥到自签名证书（有效期 10 年）
-openssl req -new -x509 -key ca/ca_key.pem -out ca/ca_cert.pem -days 3650 -subj "/CN=FRPS-HELPER-CA" -sha256
+openssl req -new -x509 -key ca/ca_key.pem -out ca/ca_cert.pem -days 3650 -subj "/CN=FRPS_HELPER_CA" -sha256
 
 # 3. 设置私钥文件权限
 chmod 600 ca/ca_key.pem

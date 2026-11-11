@@ -28,16 +28,28 @@ frpc:
   auth_whitelist:                 # 访问白名单，支持 IP 或 CIDR，默认 127.0.0.1
     - "127.0.0.1"
 
-  # FRPS 管理凭证（预留）
+  # FRPS 管理凭证（用于 /api/v1/system/status 聚合 FRPS dashboard 运行信息）
   frps_admin: "admin"
   frps_password: ""
   frps_port: 7000
+  frps_admin_addr: "127.0.0.1:9800"  # FRPS dashboard 地址（默认端口 9800）
 
   # 设备管理 HTTPS 端口
   device_port: 6999
   device_tls: true
-  device_cert_file: "certs/device-server.crt"
-  device_key_file: "certs/device-server.key"
+  # 设备固件信任锚写死为 /etc/skey/ca.pem（Monkfish Root CA），且只验证书链
+  # 不验主机名——因此 6999 必须使用 Monkfish Root CA 签发的服务器证书，
+  # 从原可用服务器复制 ca/server.cert.pem + ca/server.key.pem 即可，不可重新自签。
+  device_cert_file: "ca/server.cert.pem"
+  device_key_file: "ca/server.key.pem"
+
+  # 双向认证（方案 D 公钥钉扎）：join/status/auth 请求验签 + 响应签名。
+  # fail-closed：server_cert_file/server_key_file 缺失或非法时服务拒绝启动。
+  # 证书来源同上：从原可用服务器复制（固件 CA 写死，任何自签证书设备都会拒绝）。
+  mutual_auth: true
+  mutual_auth_window: 300          # 时间戳容差（秒）
+  server_cert_file: "ca/server.cert.pem"  # 服务器证书链（Monkfish Root CA 签发）
+  server_key_file: "ca/server.key.pem"    # 服务器私钥（签名响应）
 
   # 独立管理 HTTPS 端口（设备查询/批准、配置查看/修改；与设备接口隔离）
   manage_port: 7443
@@ -54,8 +66,78 @@ frpc:
 
   # 会话超时（秒），不填则自动取 status_interval * 3
   session_ttl: 180
+
+  # 随 join/status 响应下发设备的时钟与时区信息（不参与双向认证签名原文）。
+  # 设备据 server_time 校正本地时间，并把时区写入 /etc/config/system、启用 NTP。
+  tz_iana: "Asia/Shanghai"          # IANA 时区名（写入 system.zonename）
+  tz_posix: "CST-8"                 # POSIX TZ 串（写入 system.timezone）
+  ntp_servers:                      # 下发设备的 NTP 服务器列表
+    - "ntp.aliyun.com"
+    - "cn.pool.ntp.org"
+
   credential_query: true   # 默认 false=关闭
   # credential_token: "xxxx" # 可选，设置后必须带此 Bearer 令牌
+
+# RADIUS 扩展（设备级认证 + 记账会话记录，两个独立开关，默认均开启）
+#
+# 配置分层：本段为「文件默认层」，首次启动时种子进数据库 radius_configs 表（单行）。
+# 此后 GET/PUT /api/v1/config/radius（含 WrtHub-UI 认证源管理页）只读写数据库，
+# 修改本文件 radius 段不再生效；如需以文件值重新种子，删除 radius_configs 表中的行并重启。
+radius:
+  auth_enable: true                # RADIUS 认证服务（UDP，NAS 设备凭证校验）
+  acct_enable: true                # RADIUS 记账服务（UDP，Start/Interim/Stop/超时归档）
+  # auth_listen_addr: "0.0.0.0"    # 认证监听地址
+  # auth_listen_port: 8812         # 认证监听端口
+  # acct_listen_addr: "0.0.0.0"    # 记账监听地址
+  # acct_listen_port: 8813         # 记账监听端口
+  # auth_secret: "shared_secret_123"  # 全局认证共享密钥（默认与生产基线一致；
+  #                                  # 弱密钥，生产务必更换。留空则所有认证请求被拒，
+  #                                  # 已 join 设备优先使用各自独立密钥）
+  auth_secret: "shared_secret_123"
+  # acct_secret: ""                # 全局记账共享密钥（留空回退 auth_secret）
+  # auth_timeout: 10               # 认证请求处理超时（秒）
+  # acct_timeout: 10               # 记账请求处理超时（秒）
+  # acct_session_timeout: 600      # 会话无更新视为超时（秒，建议 > acct_interim_interval）
+  # acct_cleanup_interval: 60      # 超时会话清理扫描间隔（秒）
+  # 以下为对设备宣告的接入参数（join 时写入 devices 表并随响应下发）
+  # advertised_server: ""          # 宣告服务器地址，留空回退 frpc.xfrpc_server_addr
+  # advertised_auth_port: 0        # 宣告认证端口，0 回退 auth_listen_port
+  # advertised_acct_port: 0        # 宣告记账端口，0 回退 acct_listen_port
+  # 认证源：设备送来的 RADIUS 认证如何处理
+  #   device=设备凭证（devices 表，默认）；
+  #   local=本地 RADIUS 用户（local_users 表，独立于设备凭证）；
+  #   radius/ldap/http=转发到对应外部认证源
+  # auth_source: "device"
+  #
+  # 上游 RADIUS（auth_source=radius）：认证转发上游并原样回传；记账转发同时本地落库
+  # upstream_server: ""            # 上游服务器地址（不含端口）
+  # upstream_auth_port: 1812       # 上游认证端口
+  # upstream_acct_port: 1813       # 上游记账端口
+  # upstream_secret: ""            # 上游共享密钥（必填）
+  # upstream_stop_on_timeout: true # 会话超时未更新时向上游补发 Accounting Stop（默认 true）
+  #
+  # LDAP/AD（auth_source=ldap）：search-then-bind；记账仅本地落库
+  # ldap_server: ""
+  # ldap_port: 389                 # ldap_use_tls=true 时通常 636
+  # ldap_bind_dn: ""               # 服务账号 DN，留空=匿名检索
+  # ldap_bind_password: ""
+  # ldap_base_dn: ""               # 检索根，如 ou=users,dc=example,dc=com（必填）
+  # ldap_user_filter: "(uid=%s)"   # %s 替换为转义后的用户名（AD 常用 "(sAMAccountName=%s)"）
+  # ldap_timeout: 5                # 秒
+  # ldap_use_tls: false            # true=ldaps
+  #
+  # HTTP(S)（auth_source=http）：协议见 HTTP认证源服务器端开发手册.md
+  # http_auth_url: ""              # 认证地址（必填）
+  # http_acct_url: ""              # 记账地址，留空=不转发记账
+  # http_password_type: "plain"    # plain | md5
+  # http_shared_secret: ""         # 请求 sign 密钥；留空=不带 sign
+  # http_timeout: 5                # 秒
+  # http_tls_verify: false         # true=校验 HTTPS 服务器证书
+  #
+  # nas_ip: ""                     # 转发时强制写入的 NAS-IP-Address（属性 4）；
+                                   # 非空时，收到的认证/记账报文中已有 NAS-IP-Address 则替换，
+                                   # 没有则追加。用于 NAT/代理场景向上游宣告正确的 NAS 地址。
+
 # 日志配置
 log:
   level: "info"                   # debug | info | warn | error

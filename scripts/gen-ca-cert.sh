@@ -23,7 +23,7 @@ CA_DIR="ca"
 KEY_FILE="${CA_DIR}/ca_key.pem"
 CERT_FILE="${CA_DIR}/ca_cert.pem"
 DAYS="${DAYS:-3650}"
-CN="${CN:-FRPS-HELPER-CA}"
+CN="${CN:-FRPS_HELPER_CA}"
 
 # ---- 校验 openssl ----
 if ! command -v openssl >/dev/null 2>&1; then
