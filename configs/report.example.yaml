@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Monkfish
+#
+# 设备在线上报（class=1）示例配置。
+# 默认关闭：本文件不存在或 enabled=false 时不产生任何出站请求。
+# 启用时复制为 configs/report.yaml 并设置 enabled: true。
+
+enabled: false
+base_url: "http://127.0.0.1:8081"   # 上报服务地址
+token: ""                            # 上报服务签发的 Bearer token
+
+report_interval: 60                  # 同一设备两次 update 的最小间隔（秒）
+batch_interval_ms: 200               # 上报 worker 批量发送间隔（毫秒）
+max_attempts: 50                     # 单条事件最大重试次数，超过丢弃并告警
+tls_insecure: false                  # 远程自签证书时置 true
